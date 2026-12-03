@@ -48,8 +48,8 @@ class EexConnection(models.Model):
         for record in self:
             if not re.fullmatch(r'EEX_[A-Z0-9_]+', record.token_env or ''):
                 raise ValidationError(_('Use an environment variable starting with EEX_.'))
-            if record.minimum_refresh < 60 or record.stale_after < record.minimum_refresh:
-                raise ValidationError(_('Minimum refresh must be at least 60 seconds; stale threshold must be no shorter.'))
+            if record.minimum_refresh < 30 or record.stale_after < record.minimum_refresh:
+                raise ValidationError(_('Minimum refresh must be at least 30 seconds; stale threshold must be no shorter.'))
             if not 5 <= record.board_refresh_interval <= 3600:
                 raise ValidationError(_('Board cache refresh must be between 5 and 3,600 seconds.'))
             if not 2 <= record.fast_last_interval <= 60:
