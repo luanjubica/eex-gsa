@@ -235,6 +235,34 @@ sheets:
         self.market.catalogue_checked_at = fields.Datetime.now()
         self.assertEqual(set(imported._effective_instruments().ids), {self.instrument.id, later_month.id, daily.id})
 
+    def test_continuous_week_offsets(self):
+        # Week slots repeat each month (DEB1 is week 1 and week 5), so "next week"
+        # must come from delivery dates, not from the slot code.
+        today = fields.Date.today()
+        monday = today - timedelta(days=today.weekday())
+        Instrument = self.env['eex.instrument']
+
+        def week(code, start, isin):
+            return Instrument.create({
+                'name': '%s %s' % (code, start), 'market_id': self.market.id, 'isin': isin,
+                'short_code': code, 'maturity': start.strftime('%Y%m%d'), 'maturity_type': 'Week',
+                'delivery_start': start, 'delivery_end': start + timedelta(days=6)})
+        current = week('DEB1', monday, 'DE000WEEK0001')
+        following = week('DEB2', monday + timedelta(days=7), 'DE000WEEK0002')
+        week('DEB1', monday + timedelta(days=28), 'DE000WEEK0005')
+        week('DEB3', monday + timedelta(days=14), 'DE000WEEK0003')
+        self.assertEqual(self.market._resolve_book_symbol('/E.DEB_WEEK'), current)
+        self.assertEqual(self.market._resolve_book_symbol('/E.DEB_WEEK<0>'), current)
+        self.assertEqual(self.market._resolve_book_symbol('/E.deb_week<1>'), following)
+        self.assertEqual(self.market._resolve_book_symbol('/E.DEB_WEEK[1]'), following)
+        self.assertFalse(self.market._resolve_book_symbol('/E.DEB_WEEK<9>'))
+        series = self.env['eex.watchlist.series'].create({
+            'watchlist_id': self.watchlist.id, 'market_id': self.market.id, 'symbol': '/E.DEB_WEEK<1>'})
+        self.assertEqual(series.instrument_id, following)
+        # Once the current week has passed, <1> rolls to the week after.
+        self.market.trade_date = monday + timedelta(days=7)
+        self.assertEqual(series.instrument_id.delivery_start, monday + timedelta(days=14))
+
     def test_history_dashboard_returns_date_by_instrument_tables(self):
         history_date = fields.Date.today() - timedelta(days=1)
         self.env['eex.historical'].create({
