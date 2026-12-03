@@ -118,8 +118,8 @@ class EexWatchlist(models.Model):
     @api.constrains('refresh_interval', 'instrument_ids', 'series_ids', 'owner_id', 'company_id')
     def _validate_watchlist(self):
         for record in self:
-            if record.refresh_interval != 0 and record.refresh_interval < 60:
-                raise ValidationError(_('Use 0 for manual collection, or at least 60 seconds.'))
+            if record.refresh_interval != 0 and record.refresh_interval < 30:
+                raise ValidationError(_('Use 0 for manual collection, or at least 30 seconds.'))
             if len(record.instrument_ids) + len(record.series_ids) > 500:
                 raise ValidationError(_('A watchlist can contain at most 500 instruments.'))
             if record.company_id not in record.owner_id.company_ids:

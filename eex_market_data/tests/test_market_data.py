@@ -417,6 +417,31 @@ sheets:
         self.env['eex.job']._schedule()
         self.assertNotEqual(watchlist.last_scheduled, previous)
 
+    def test_thirty_second_collection(self):
+        with self.assertRaises(ValidationError):
+            self.connection.minimum_refresh = 20
+        with self.assertRaises(ValidationError):
+            self.watchlist.write({'refresh_interval': 20})
+        self.connection.minimum_refresh = 30
+        self.market.dates_checked_at = fields.Datetime.now()
+        watchlist = self.watchlist.sudo()
+        watchlist.write({'refresh_interval': 30, 'refresh_requested': False,
+                         'last_scheduled': fields.Datetime.now() - timedelta(seconds=20)})
+        previous = watchlist.last_scheduled
+        self.env['eex.job']._schedule()
+        self.assertEqual(watchlist.last_scheduled, previous, 'Not due before 30 s minus 5 s tolerance.')
+        watchlist.last_scheduled = fields.Datetime.now() - timedelta(seconds=26)
+        self.env['eex.job']._schedule()
+        self.assertNotEqual(watchlist.last_scheduled, previous)
+        # Cron wakes itself for the next 30 s target instead of the next minute.
+        self.env['eex.job'].search([]).write({'state': 'done'})
+        triggers = self.env['ir.cron.trigger'].search_count([])
+        with patch('odoo.addons.eex_market_data.models.job.EexClient.get', return_value=[]):
+            self.env['eex.job']._cron_collect()
+        self.assertGreater(self.env['ir.cron.trigger'].search_count([]), triggers)
+        due = self.env['eex.job']._next_watchlist_due()
+        self.assertLessEqual(due, fields.Datetime.now() + timedelta(seconds=30))
+
     def test_live_jobs_run_before_history(self):
         yesterday = fields.Date.today() - timedelta(days=1)
         history = self.job('hist_stat', history_from=yesterday, history_to=yesterday)

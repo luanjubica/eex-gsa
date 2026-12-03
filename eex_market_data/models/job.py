@@ -39,6 +39,11 @@ KINDS = [('commodities', 'Discover commodities'), ('areas', 'Discover areas'),
 HISTORY_ENDPOINTS = {'hist_stat': ('stats', 'stat'), 'hist_spr': ('sprs', 'spr')}
 
 
+def _tolerance(wait):
+    """Drift allowance: 10 s at one minute, proportionally less for shorter targets."""
+    return min(SCHEDULE_TOLERANCE, wait // 6)
+
+
 class EexJob(models.Model):
     _name = 'eex.job'
     _description = 'EEX Collection Job'
@@ -112,7 +117,7 @@ class EexJob(models.Model):
             return job
         if job.state == 'done' or restored_token or range_changed or scope_changed:
             earliest = (job.last_attempt or fields.Datetime.now()) + timedelta(
-                seconds=max(0, connection.minimum_refresh - SCHEDULE_TOLERANCE))
+                seconds=max(0, connection.minimum_refresh - _tolerance(connection.minimum_refresh)))
             job.write({'state': 'pending', 'attempts': 0, 'message': False,
                        'next_run': max(fields.Datetime.now(), earliest)})
         return job
@@ -169,7 +174,7 @@ class EexJob(models.Model):
                     wait = max(watchlist.refresh_interval, connection.minimum_refresh)
                 else:
                     continue
-                if elapsed is not None and elapsed < wait - SCHEDULE_TOLERANCE:
+                if elapsed is not None and elapsed < wait - _tolerance(wait):
                     continue
                 markets = watchlist._watched_markets().filtered('enabled')
                 for market in markets:
@@ -274,10 +279,28 @@ class EexJob(models.Model):
         upcoming = self.search([('state', '=', 'pending'), ('connection_id.enabled', '=', True),
                                 ('connection_id.active', '=', True)], order='next_run', limit=1)
         now = fields.Datetime.now()
-        if upcoming and upcoming.next_run < now + timedelta(seconds=60):
-            # Keep draining the queue instead of waiting for the next minute;
-            # the client still spaces every request.
-            self._trigger_collection_at(max(now, upcoming.next_run))
+        # Keep draining the queue, and wake for watchlists due sooner than the
+        # next minute (30 s targets); the client still spaces every request.
+        wake = [moment for moment in (upcoming.next_run if upcoming else None, self._next_watchlist_due())
+                if moment and moment < now + timedelta(seconds=60)]
+        if wake:
+            self._trigger_collection_at(max(now, min(wake)))
+
+    @api.model
+    def _next_watchlist_due(self):
+        """Earliest moment a watchlist with a sub-minute target needs scheduling."""
+        due = None
+        for connection in self.env['eex.connection'].search([('enabled', '=', True)]):
+            if connection.minimum_refresh >= 60:
+                continue
+            lists = self.env['eex.watchlist'].search([
+                ('company_id', '=', connection.company_id.id), ('refresh_interval', '>', 0),
+                ('refresh_interval', '<', 60), ('last_scheduled', '!=', False)])
+            for watchlist in lists:
+                wait = max(watchlist.refresh_interval, connection.minimum_refresh)
+                moment = watchlist.last_scheduled + timedelta(seconds=wait - _tolerance(wait))
+                due = moment if due is None else min(due, moment)
+        return due
 
     @api.model
     def _trigger_collection_at(self, when):
