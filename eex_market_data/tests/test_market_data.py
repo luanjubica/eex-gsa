@@ -383,3 +383,67 @@ sheets:
         with self.assertRaises(ValidationError):
             with self.env.cr.savepoint():
                 self.connection.write({'board_refresh_interval': 2})
+
+    def test_manual_refresh_skips_watchlist_interval_but_keeps_minimum(self):
+        self.market.dates_checked_at = fields.Datetime.now()
+        watchlist = self.watchlist.sudo()
+        watchlist.write({'refresh_interval': 3600, 'refresh_requested': False,
+                         'last_scheduled': fields.Datetime.now() - timedelta(seconds=120)})
+        previous = watchlist.last_scheduled
+        self.env['eex.job']._schedule()
+        self.assertEqual(watchlist.last_scheduled, previous, 'Interval not reached and no request.')
+        triggers = self.env['ir.cron.trigger'].search_count([])
+        self.watchlist.action_refresh()
+        self.assertGreater(self.env['ir.cron.trigger'].search_count([]), triggers,
+                           'A refresh request wakes the collector immediately.')
+        self.env['eex.job']._schedule()
+        self.assertNotEqual(watchlist.last_scheduled, previous)
+        self.assertFalse(watchlist.refresh_requested)
+        self.assertTrue(self.env['eex.job'].search([('market_id', '=', self.market.id), ('kind', '=', 'stat')]))
+        # Within the administrator minimum the request waits.
+        watchlist.write({'refresh_requested': True,
+                         'last_scheduled': fields.Datetime.now() - timedelta(seconds=20)})
+        recent = watchlist.last_scheduled
+        self.env['eex.job']._schedule()
+        self.assertEqual(watchlist.last_scheduled, recent)
+        self.assertTrue(watchlist.refresh_requested)
+
+    def test_schedule_tolerates_cron_drift(self):
+        self.market.dates_checked_at = fields.Datetime.now()
+        watchlist = self.watchlist.sudo()
+        watchlist.write({'refresh_interval': 60, 'refresh_requested': False,
+                         'last_scheduled': fields.Datetime.now() - timedelta(seconds=55)})
+        previous = watchlist.last_scheduled
+        self.env['eex.job']._schedule()
+        self.assertNotEqual(watchlist.last_scheduled, previous)
+
+    def test_live_jobs_run_before_history(self):
+        yesterday = fields.Date.today() - timedelta(days=1)
+        history = self.job('hist_stat', history_from=yesterday, history_to=yesterday)
+        history.next_run = fields.Datetime.now() - timedelta(hours=1)
+        live = self.job('stat')
+        self.assertLess(live.priority, history.priority)
+        first = self.env['eex.job'].search([('state', '=', 'pending')], limit=1)
+        self.assertEqual(first, live)
+
+    def test_worker_collects_and_stores_quotes(self):
+        self.market.dates_checked_at = fields.Datetime.now()
+        self.watchlist.sudo().write({'refresh_requested': True, 'last_scheduled': False})
+        with patch('odoo.addons.eex_market_data.models.job.EexClient.get',
+                   return_value=[self.row(LastPx=81.5, BidPx=81, AskPx=82, Px=80)]), \
+                patch('odoo.addons.eex_market_data.services.client.time.sleep'):
+            self.env['eex.job']._cron_collect()
+        jobs = self.env['eex.job'].search([('market_id', '=', self.market.id), ('kind', 'in', ('stat', 'tob', 'spr'))])
+        self.assertEqual(set(jobs.mapped('state')), {'done'})
+        values = {quote.kind: quote.values_json for quote in self.instrument.quote_ids}
+        self.assertEqual(values['stat']['last'], 81.5)
+        self.assertEqual(values['spr']['settlement'], 80)
+
+    def test_dashboard_version_changes_when_values_arrive(self):
+        board = self.watchlist.with_user(self.alice)
+        before = board.dashboard_version(self.watchlist.id)
+        self.assertTrue(before)
+        self.job()._store_quotes([self.row(LastPx=60)])
+        self.assertNotEqual(board.dashboard_version(self.watchlist.id), before)
+        with self.assertRaises(AccessError):
+            self.watchlist.with_user(self.bob).dashboard_version(self.watchlist.id)

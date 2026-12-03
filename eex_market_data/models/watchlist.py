@@ -166,6 +166,7 @@ class EexWatchlist(models.Model):
     def action_refresh(self):
         self._check_read()
         self.sudo().write({'refresh_requested': True})
+        self.env['eex.job']._trigger_collection()
         return {'type': 'ir.actions.client', 'tag': 'display_notification', 'params': {
             'title': _('Refresh queued'), 'message': _('Collection runs in the background, subject to the minimum interval.'),
             'type': 'success', 'sticky': False}}
@@ -255,6 +256,7 @@ class EexWatchlist(models.Model):
         for market in markets:
             self.env['eex.job'].sudo()._enqueue(market.connection_id, 'dates', market)
         markets.sudo().write({'history_requested': True})
+        self.env['eex.job']._trigger_collection()
         connection = self.env['eex.connection'].sudo().search([('company_id', '=', self.company_id.id)], limit=1)
         days = connection.history_backfill_days if connection else 10
         return {'type': 'ir.actions.client', 'tag': 'display_notification', 'params': {
@@ -377,6 +379,30 @@ class EexWatchlist(models.Model):
                 by_market.get(instrument.market_id.id), now, today, stale_after)}
             for instrument in instruments
         ]}
+
+    @api.model
+    def dashboard_version(self, watchlist_id):
+        """Cheap fingerprint of everything the board shows; it changes whenever
+        the board should reload. Polled every few seconds by open boards."""
+        self.check_access_rights('read')
+        watchlist = self.browse(int(watchlist_id)).exists()
+        if not watchlist:
+            return False
+        watchlist._check_read()
+        instruments = watchlist._effective_instruments()
+        markets = watchlist._watched_markets().sudo()
+        quote = self.env['eex.quote'].sudo().search(
+            [('instrument_id', 'in', instruments.ids)], order='write_date desc', limit=1)
+        job = self.env['eex.job'].sudo().search(
+            [('market_id', 'in', markets.ids), ('kind', 'in', ['stat', 'tob', 'spr'])],
+            order='write_date desc', limit=1)
+        connection = self.env['eex.connection'].sudo().search(
+            [('company_id', '=', watchlist.company_id.id)], limit=1)
+        series = watchlist.series_ids.sorted('write_date', reverse=True)[:1]
+        parts = [watchlist.write_date, quote.write_date, job.write_date, connection.write_date,
+                 max(markets.mapped('write_date'), default=False), series.write_date,
+                 ','.join(map(str, instruments.ids))]
+        return '|'.join(str(part or '') for part in parts)
 
     @api.model
     def dashboard_data(self, watchlist_id=False):

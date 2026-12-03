@@ -1,10 +1,32 @@
 /** @odoo-module **/
 import { registry } from '@web/core/registry';
 import { useService } from '@web/core/utils/hooks';
-import { Component, onWillStart, onWillDestroy, useState } from '@odoo/owl';
+import { Component, onWillStart, onWillDestroy, onWillUnmount, onWillUpdateProps, useState } from '@odoo/owl';
 
 const priceFormatter = new Intl.NumberFormat(undefined, { maximumFractionDigits: 4 });
 const volumeFormatter = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+// Open boards ask Odoo every few seconds whether anything changed (one cheap
+// query) and reload only when it did. The full reload at the configured board
+// interval still runs so stale/previous-day statuses age correctly.
+const CHANGE_CHECK_MS = 5000;
+
+/** Countdown with its own state, so ticking never re-renders the table. */
+export class EexCheckTimer extends Component {
+    setup() {
+        this.state = useState({ seconds: 0, progress: 0 });
+        this.update(this.props);
+        this.timer = setInterval(() => this.update(this.props), 1000);
+        onWillUpdateProps((nextProps) => this.update(nextProps));
+        onWillUnmount(() => clearInterval(this.timer));
+    }
+    update({ nextAt, duration }) {
+        const remaining = Math.max(0, nextAt - Date.now());
+        this.state.seconds = Math.ceil(remaining / 1000);
+        this.state.progress = duration ? Math.min(100, Math.round(100 * (duration - remaining) / duration)) : 0;
+    }
+}
+EexCheckTimer.template = 'eex_market_data.CheckTimer';
+EexCheckTimer.props = ['nextAt', 'duration', 'busy', 'interval'];
 
 export class EexDashboard extends Component {
     setup() {
@@ -12,9 +34,10 @@ export class EexDashboard extends Component {
         this.action = useService('action');
         this.notification = useService('notification');
         this.state = useState({
-            data: null, error: '', busy: false, changedCells: {},
-            secondsUntilCheck: 60, checkProgress: 0,
+            data: null, error: '', busy: false, changedCells: {}, nextAt: 0, duration: 0,
         });
+        this.version = null;
+        this.nextChangeCheck = 0;
         this.selected = this.props.action.params?.watchlist_id || false;
         this.requestedWatchlist = this.selected;
         this.alive = true;
@@ -43,7 +66,7 @@ export class EexDashboard extends Component {
         document.addEventListener('visibilitychange', this.onVisibility);
         onWillStart(async () => {
             await this.load();
-            if (this.alive) this.timer = setInterval(() => this.tick(), 250);
+            if (this.alive) this.timer = setInterval(() => this.tick(), 1000);
         });
         onWillDestroy(() => {
             this.alive = false;
@@ -74,20 +97,33 @@ export class EexDashboard extends Component {
     }
     scheduleNextCheck() {
         const seconds = this.state.data?.board_refresh_interval || 60;
-        this.pollDuration = seconds * 1000;
-        this.nextCheckAt = Date.now() + this.pollDuration;
-        this.state.secondsUntilCheck = seconds;
-        this.state.checkProgress = 0;
+        this.state.duration = seconds * 1000;
+        this.state.nextAt = Date.now() + this.state.duration;
+        this.nextChangeCheck = Date.now() + CHANGE_CHECK_MS;
     }
     tick() {
-        if (document.hidden || !this.nextCheckAt) return;
-        const remaining = Math.max(0, this.nextCheckAt - Date.now());
-        this.state.secondsUntilCheck = Math.ceil(remaining / 1000);
-        this.state.checkProgress = Math.min(100, Math.round(100 * (this.pollDuration - remaining) / this.pollDuration));
-        if (!remaining && !this.state.busy) this.load();
         const now = Date.now();
+        // Only touch reactive state when a highlight actually expires.
         for (const [key, until] of Object.entries(this.state.changedCells)) {
             if (until <= now) delete this.state.changedCells[key];
+        }
+        if (document.hidden || !this.state.nextAt || this.state.busy) return;
+        if (now >= this.state.nextAt) {
+            this.load();
+        } else if (now >= this.nextChangeCheck && this.selected) {
+            this.checkForChanges();
+        }
+    }
+    async checkForChanges() {
+        this.nextChangeCheck = Date.now() + CHANGE_CHECK_MS;
+        const watchlist = this.selected;
+        try {
+            const version = await this.orm.silent.call('eex.watchlist', 'dashboard_version', [watchlist]);
+            if (this.alive && watchlist === this.requestedWatchlist && version !== this.version) {
+                await this.load();
+            }
+        } catch {
+            // The next full check reports connection problems.
         }
     }
     async load() {
@@ -100,8 +136,12 @@ export class EexDashboard extends Component {
         const watchlist = this.requestedWatchlist;
         this.state.busy = true;
         try {
-            const data = await this.orm.call('eex.watchlist', 'dashboard_data', [watchlist]);
+            const [data, version] = await Promise.all([
+                this.orm.silent.call('eex.watchlist', 'dashboard_data', [watchlist]),
+                watchlist ? this.orm.silent.call('eex.watchlist', 'dashboard_version', [watchlist]) : false,
+            ]);
             if (this.alive && this.requestedWatchlist === watchlist) {
+                this.version = data.selected === watchlist ? version : null;
                 this.trackChanges(data);
                 this.state.data = data;
                 this.selected = data.selected;
@@ -203,7 +243,7 @@ export class EexDashboard extends Component {
     async refresh() {
         try {
             await this.orm.call('eex.watchlist', 'action_refresh', [[this.selected]]);
-            this.notification.add('Refresh queued. The background worker will collect data within the configured limits.', { type: 'info' });
+            this.notification.add('Refresh queued. The background worker starts collecting now, within the configured limits.', { type: 'info' });
             await this.load();
         } catch (error) {
             this.notification.add('Could not queue a refresh.', { type: 'danger' });
@@ -266,6 +306,7 @@ export class EexDashboard extends Component {
     }
 }
 EexDashboard.template = 'eex_market_data.Dashboard';
+EexDashboard.components = { EexCheckTimer };
 registry.category('actions').add('eex_market_data.dashboard', EexDashboard);
 
 export class EexHistoryDashboard extends Component {
