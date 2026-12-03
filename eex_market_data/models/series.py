@@ -35,7 +35,7 @@ class EexWatchlistSeries(models.Model):
             vals['symbol'] = vals['symbol'].strip().upper()
         return super().write(vals)
 
-    @api.depends('symbol', 'market_id', 'market_id.catalogue_checked_at')
+    @api.depends('symbol', 'market_id', 'market_id.catalogue_checked_at', 'market_id.trade_date')
     def _compute_instrument(self):
         resolved = {}
         for line in self:

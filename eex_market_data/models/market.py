@@ -30,8 +30,20 @@ CONTINUOUS_SYMBOLS = {
 }
 
 
+def split_offset(symbol):
+    """Return (base symbol, offset) for `/E.X<n>` or `/E.X[n]`; offset 0 when absent."""
+    rolling = ROLLING_SYMBOL.fullmatch(symbol)
+    if not rolling:
+        return symbol, 0
+    root, angle_offset, square_offset = rolling.groups()
+    offset_text = angle_offset or square_offset
+    if not offset_text:
+        return symbol, 0
+    return '/E.' + root.upper(), int(offset_text) if len(offset_text) <= 3 else None
+
+
 def is_rolling_book_symbol(symbol):
-    return symbol in CONTINUOUS_SYMBOLS or (
+    return split_offset(symbol)[0] in CONTINUOUS_SYMBOLS or (
         not FIXED_SYMBOL.fullmatch(symbol) and bool(ROLLING_SYMBOL.fullmatch(symbol)))
 
 
@@ -66,7 +78,8 @@ class EexMarket(models.Model):
             return maturity_type in ('week', 'weekly') or ('week' in maturity_type and 'weekend' not in maturity_type)
         return maturity_type in ('day', 'daily')
 
-    def _continuous_instrument(self, prefix, series):
+    def _continuous_instrument(self, prefix, series, offset=0):
+        """The day/week/weekend contract covering the trading date; offset 1 is the next one."""
         candidates = self.env['eex.instrument'].search([
             ('market_id', '=', self.id), ('available', '=', True),
             ('short_code', '=ilike', prefix + '%'),
@@ -75,21 +88,28 @@ class EexMarket(models.Model):
         if not candidates:
             return self.env['eex.instrument']
         trade_date = self.trade_date or fields.Date.today()
-        covering = candidates.filtered(
-            lambda instrument: instrument.delivery_start and instrument.delivery_end
-            and instrument.delivery_start <= trade_date <= instrument.delivery_end)
-        if covering:
-            return covering[:1]
-        future = candidates.filtered(lambda instrument: instrument.delivery_start
-                                     and instrument.delivery_start >= trade_date)
-        return future[:1]
+        # From the period covering the trading date (or the next one to start),
+        # one entry per delivery period, in delivery order.
+        periods = {}
+        for instrument in candidates:
+            if instrument.delivery_start and (
+                    instrument.delivery_start >= trade_date
+                    or (instrument.delivery_end and instrument.delivery_end >= trade_date)):
+                periods.setdefault(instrument.delivery_start, instrument)
+        ordered = [periods[start] for start in sorted(periods)]
+        if offset < len(ordered):
+            return ordered[offset]
+        return self.env['eex.instrument']
 
     def _resolve_book_symbol(self, symbol):
         self.ensure_one()
         normalized = symbol.strip().upper()
-        continuous = CONTINUOUS_SYMBOLS.get(normalized)
+        base, offset = split_offset(normalized)
+        continuous = CONTINUOUS_SYMBOLS.get(base)
         if continuous:
-            return self._continuous_instrument(*continuous)
+            if offset is None:
+                return self.env['eex.instrument']
+            return self._continuous_instrument(*continuous, offset=offset)
 
         fixed = FIXED_SYMBOL.fullmatch(normalized)
         if fixed:
