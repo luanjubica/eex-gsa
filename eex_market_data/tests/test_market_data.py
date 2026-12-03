@@ -439,6 +439,43 @@ sheets:
         self.assertEqual(values['stat']['last'], 81.5)
         self.assertEqual(values['spr']['settlement'], 80)
 
+    def test_owner_edits_rolling_contracts_in_form(self):
+        from odoo.tests.common import Form
+        with Form(self.watchlist.with_user(self.alice)) as form:
+            with form.series_ids.new() as line:
+                line.market_id = self.market
+                line.symbol = ' /e.debm<0> '
+        series = self.watchlist.series_ids
+        self.assertEqual(series.symbol, '/E.DEBM<0>')
+        self.assertEqual(series.instrument_id, self.instrument)
+        series.with_user(self.alice).write({'symbol': '/E.DEBM<1>'})
+        self.assertFalse(series.instrument_id)
+        with self.assertRaises(ValidationError):
+            series.with_user(self.alice).write({'symbol': '/E.DEBMV26'})
+        self.watchlist.write({'shared': True})
+        with self.assertRaises(AccessError):
+            series.with_user(self.bob).write({'symbol': '/E.DEBM'})
+        with self.assertRaises(AccessError):
+            self.env['eex.watchlist.series'].with_user(self.bob).create({
+                'watchlist_id': self.watchlist.id, 'market_id': self.market.id, 'symbol': '/E.DEBM'})
+
+    def test_outage_errors_never_park_jobs(self):
+        job = self.job()
+        job.write({'attempts': 9, 'next_run': fields.Datetime.now()})
+        with patch('odoo.addons.eex_market_data.models.job.EexClient.get',
+                   side_effect=EexError('EEX returned HTTP 500.', True)):
+            job._run()
+        self.assertEqual(job.state, 'pending')
+        self.assertLessEqual(job.next_run, fields.Datetime.now() + timedelta(seconds=900))
+        # Jobs parked by older releases, or by permanent errors, are rechecked hourly.
+        job.write({'state': 'failed', 'last_attempt': fields.Datetime.now() - timedelta(minutes=30)})
+        self.job()
+        self.assertEqual(job.state, 'failed')
+        job.write({'last_attempt': fields.Datetime.now() - timedelta(hours=2)})
+        self.job()
+        self.assertEqual(job.state, 'pending')
+        self.assertLessEqual(job.next_run, fields.Datetime.now())
+
     def test_dashboard_version_changes_when_values_arrive(self):
         board = self.watchlist.with_user(self.alice)
         before = board.dashboard_version(self.watchlist.id)

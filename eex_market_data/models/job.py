@@ -21,6 +21,11 @@ RETRY_PARAM = 'eex_market_data.collector_retry_at'
 SCHEDULE_TOLERANCE = 10
 BATCH_SECONDS = 40
 BATCH_JOBS = 20
+# A failed job is retried automatically after this long, so an EEX outage
+# cannot leave a board stuck until an administrator presses Retry.
+FAILED_RECHECK = 3600
+# Upper bound of the backoff between attempts after a temporary EEX error.
+RETRY_BACKOFF_MAX = {'stat': 900, 'tob': 900, 'spr': 900, 'dates': 900}
 LIVE_KINDS = ('stat', 'tob', 'spr')
 # Lower runs first: live prices are never queued behind history backfill.
 KIND_PRIORITY = {'dates': 0, 'stat': 1, 'tob': 1, 'spr': 1, 'catalogue': 2,
@@ -94,7 +99,16 @@ class EexJob(models.Model):
                        'history_window_start': history_window_start, 'history_range_complete': False})
         restored_token = (job.state == 'failed' and job.message == MISSING_TOKEN_MESSAGE
                           and bool(connection._token()))
+        now = fields.Datetime.now()
+        # Token problems need an administrator; anything else is rechecked.
+        recheck_failure = (job.state == 'failed'
+                           and job.message not in (INVALID_TOKEN_MESSAGE, MISSING_TOKEN_MESSAGE)
+                           and (not job.last_attempt
+                                or (now - job.last_attempt).total_seconds() >= FAILED_RECHECK))
         if job.state == 'done' and not repeat and not (range_changed or scope_changed):
+            return job
+        if recheck_failure:
+            job.write({'state': 'pending', 'attempts': 0, 'next_run': now})
             return job
         if job.state == 'done' or restored_token or range_changed or scope_changed:
             earliest = (job.last_attempt or fields.Datetime.now()) + timedelta(
@@ -280,8 +294,11 @@ class EexJob(models.Model):
                 self._execute(client)
         except EexError as error:
             attempts = self.attempts + 1
-            retry = error.retryable and attempts < 5
-            next_run = now + timedelta(seconds=max(error.retry_after, min(3600, 60 * 2 ** attempts)))
+            # Temporary errors (HTTP 5xx, timeouts) keep retrying with a capped
+            # backoff instead of parking the job until someone retries it.
+            retry = error.retryable
+            backoff = min(RETRY_BACKOFF_MAX.get(self.kind, 3600), 60 * 2 ** min(attempts, 6))
+            next_run = now + timedelta(seconds=max(error.retry_after, backoff))
             self.write({'last_attempt': now, 'attempts': attempts, 'state': 'pending' if retry else 'failed',
                         'message': str(error), 'next_run': next_run})
             if error.retry_after:

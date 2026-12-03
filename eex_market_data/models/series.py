@@ -29,6 +29,12 @@ class EexWatchlistSeries(models.Model):
             cleaned.append(values)
         return super().create(cleaned)
 
+    def write(self, vals):
+        vals = {key: value for key, value in vals.items() if key not in {'instrument_id', 'company_id'}}
+        if vals.get('symbol'):
+            vals['symbol'] = vals['symbol'].strip().upper()
+        return super().write(vals)
+
     @api.depends('symbol', 'market_id', 'market_id.catalogue_checked_at')
     def _compute_instrument(self):
         resolved = {}
