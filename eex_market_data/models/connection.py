@@ -76,6 +76,7 @@ class EexConnection(models.Model):
         if not self.enabled or not self._token():
             raise ValidationError(_('Set the token on the server and enable collection first.'))
         self.env['eex.job'].sudo()._enqueue(self, 'commodities')
+        self.env['eex.job']._trigger_collection()
         return {'type': 'ir.actions.client', 'tag': 'display_notification', 'params': {
             'title': _('Discovery queued'), 'message': _('The background worker will load available markets.'),
             'type': 'success', 'sticky': False}}

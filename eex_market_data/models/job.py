@@ -1,8 +1,10 @@
 import logging
+import threading
 import time
 from datetime import datetime, timedelta
 
 import pytz
+from psycopg2 import OperationalError, errorcodes
 
 from odoo import api, fields, models, _
 from odoo.exceptions import AccessError
@@ -14,6 +16,17 @@ _logger = logging.getLogger(__name__)
 WORKER_LOCK = 1162170674
 SERVICE_LOCK = 1162170675
 RETRY_PARAM = 'eex_market_data.collector_retry_at'
+# Cron start times drift by several seconds; without slack a 60 s target can
+# slip to the following run and become ~120 s.
+SCHEDULE_TOLERANCE = 10
+BATCH_SECONDS = 40
+BATCH_JOBS = 20
+LIVE_KINDS = ('stat', 'tob', 'spr')
+# Lower runs first: live prices are never queued behind history backfill.
+KIND_PRIORITY = {'dates': 0, 'stat': 1, 'tob': 1, 'spr': 1, 'catalogue': 2,
+                 'commodities': 3, 'areas': 3, 'hist_stat': 5, 'hist_spr': 5}
+CONCURRENCY_ERRORS = (errorcodes.LOCK_NOT_AVAILABLE, errorcodes.SERIALIZATION_FAILURE,
+                      errorcodes.DEADLOCK_DETECTED)
 KINDS = [('commodities', 'Discover commodities'), ('areas', 'Discover areas'),
          ('dates', 'Discover trade dates'), ('catalogue', 'Synchronize instruments'),
          ('stat', 'Statistics'), ('tob', 'Bid / ask'), ('spr', 'Settlement'),
@@ -24,7 +37,7 @@ HISTORY_ENDPOINTS = {'hist_stat': ('stats', 'stat'), 'hist_spr': ('sprs', 'spr')
 class EexJob(models.Model):
     _name = 'eex.job'
     _description = 'EEX Collection Job'
-    _order = 'next_run, id'
+    _order = 'priority, next_run, id'
 
     name = fields.Char(required=True)
     connection_id = fields.Many2one('eex.connection', required=True, ondelete='cascade')
@@ -38,6 +51,7 @@ class EexJob(models.Model):
     history_window_start = fields.Date(readonly=True)
     history_range_complete = fields.Boolean(readonly=True)
     kind = fields.Selection(KINDS, required=True)
+    priority = fields.Integer(compute='_compute_priority', store=True, index=True)
     state = fields.Selection([('pending', 'Queued'), ('done', 'Completed'), ('failed', 'Needs attention')], default='pending', required=True)
     next_run = fields.Datetime(default=fields.Datetime.now, required=True, index=True)
     last_attempt = fields.Datetime()
@@ -45,6 +59,11 @@ class EexJob(models.Model):
     attempts = fields.Integer(default=0)
     message = fields.Char(readonly=True)
     _sql_constraints = [('job_unique', 'unique(name)', 'Collection job already exists.')]
+
+    @api.depends('kind')
+    def _compute_priority(self):
+        for job in self:
+            job.priority = KIND_PRIORITY.get(job.kind, 9)
 
     @api.model
     def _lock_queue(self):
@@ -78,7 +97,8 @@ class EexJob(models.Model):
         if job.state == 'done' and not repeat and not (range_changed or scope_changed):
             return job
         if job.state == 'done' or restored_token or range_changed or scope_changed:
-            earliest = (job.last_attempt or fields.Datetime.now()) + timedelta(seconds=connection.minimum_refresh)
+            earliest = (job.last_attempt or fields.Datetime.now()) + timedelta(
+                seconds=max(0, connection.minimum_refresh - SCHEDULE_TOLERANCE))
             job.write({'state': 'pending', 'attempts': 0, 'message': False,
                        'next_run': max(fields.Datetime.now(), earliest)})
         return job
@@ -126,9 +146,16 @@ class EexJob(models.Model):
                     self._enqueue(connection, 'dates', market)
             lists = self.env['eex.watchlist'].search([('company_id', '=', connection.company_id.id)])
             for watchlist in lists:
-                interval = max(watchlist.refresh_interval, connection.minimum_refresh)
-                due = not watchlist.last_scheduled or (now - watchlist.last_scheduled).total_seconds() >= interval
-                if not due or not (watchlist.refresh_interval or watchlist.refresh_requested):
+                elapsed = (now - watchlist.last_scheduled).total_seconds() if watchlist.last_scheduled else None
+                if watchlist.refresh_requested:
+                    # A manual request skips the watchlist interval; only the
+                    # administrator minimum protects the shared EEX account.
+                    wait = connection.minimum_refresh
+                elif watchlist.refresh_interval:
+                    wait = max(watchlist.refresh_interval, connection.minimum_refresh)
+                else:
+                    continue
+                if elapsed is not None and elapsed < wait - SCHEDULE_TOLERANCE:
                     continue
                 markets = watchlist._watched_markets().filtered('enabled')
                 for market in markets:
@@ -178,25 +205,71 @@ class EexJob(models.Model):
         ]
 
     @api.model
+    def _autocommit(self):
+        return not (getattr(threading.current_thread(), 'testing', False)
+                    or self.env.registry.in_test_mode())
+
+    @api.model
+    def _trigger_collection(self):
+        """Wake the cron collector now instead of at its next minute."""
+        if self.env['eex.connection']._uses_service_collector():
+            return  # The dedicated service polls continuously.
+        cron = self.sudo().env.ref('eex_market_data.ir_cron_eex_collect', raise_if_not_found=False)
+        if cron:
+            cron._trigger()
+
+    @api.model
     def _cron_collect(self):
         self = self.sudo()
         if self.env['eex.connection']._uses_service_collector():
             return
-        self.env.cr.execute('SELECT pg_try_advisory_xact_lock(%s)', [WORKER_LOCK])
-        if not self.env.cr.fetchone()[0] or self._collection_paused():
-            return
-        self._schedule()
-        deadline = time.monotonic() + 40
+        autocommit = self._autocommit()
+        cr = self.env.cr
+        deadline = time.monotonic() + BATCH_SECONDS
         processed = set()
-        for _unused in range(20):
-            if time.monotonic() >= deadline:
-                break
-            job = self.search(self._due_jobs() + [('id', 'not in', list(processed))], limit=1)
-            if not job:
-                break
-            processed.add(job.id)
-            if job._run():
-                break
+        try:
+            for step in range(BATCH_JOBS + 1):
+                if time.monotonic() >= deadline:
+                    break
+                # The queue lock is taken per step and released by each commit,
+                # so user actions wait for one job at most, not a whole batch.
+                cr.execute('SELECT pg_try_advisory_xact_lock(%s)', [WORKER_LOCK])
+                if not cr.fetchone()[0] or self._collection_paused():
+                    return
+                if not step:
+                    self._schedule()
+                else:
+                    job = self.search(self._due_jobs() + [('id', 'not in', list(processed))], limit=1)
+                    if not job:
+                        break
+                    processed.add(job.id)
+                    throttled = job._run()
+                    if throttled:
+                        return
+                # Each job is its own transaction: boards see prices as soon as
+                # they are stored, and a later failure cannot discard them.
+                if autocommit:
+                    cr.commit()
+        except OperationalError as error:
+            if error.pgcode not in CONCURRENCY_ERRORS or not autocommit:
+                raise
+            # A user changed the same row meanwhile; retried on the next run.
+            cr.rollback()
+            _logger.info('EEX collection step deferred after a concurrent update.')
+            return
+        upcoming = self.search([('state', '=', 'pending'), ('connection_id.enabled', '=', True),
+                                ('connection_id.active', '=', True)], order='next_run', limit=1)
+        now = fields.Datetime.now()
+        if upcoming and upcoming.next_run < now + timedelta(seconds=60):
+            # Keep draining the queue instead of waiting for the next minute;
+            # the client still spaces every request.
+            self._trigger_collection_at(max(now, upcoming.next_run))
+
+    @api.model
+    def _trigger_collection_at(self, when):
+        cron = self.sudo().env.ref('eex_market_data.ir_cron_eex_collect', raise_if_not_found=False)
+        if cron:
+            cron._trigger(when)
 
     def _run(self, client=None):
         """Run a single job. Return true when EEX asks the collector to back off."""
@@ -218,17 +291,24 @@ class EexJob(models.Model):
                 self.search([('connection_id', '=', self.connection_id.id), ('state', '=', 'pending')]).write({
                     'state': 'failed', 'message': str(error),
                 })
+        except OperationalError as error:
+            if error.pgcode in CONCURRENCY_ERRORS:
+                raise
+            self._processing_failed(now)
         except Exception:
-            # Avoid logging request headers or payloads.
-            _logger.error('EEX job %s failed during processing; inspect schema/normalization.', self.id)
-            self.write({'last_attempt': now, 'state': 'failed',
-                        'message': 'Processing failed. Check the response schema and server installation.'})
+            self._processing_failed(now)
         else:
             self.write({'state': 'done', 'last_attempt': now, 'last_success': fields.Datetime.now(),
                         'attempts': 0, 'message': False})
             if self.kind == 'stat' and self.env['eex.connection']._uses_service_collector():
                 self._notify_latest()
         return False
+
+    def _processing_failed(self, now):
+        # Avoid logging request headers or payloads.
+        _logger.error('EEX job %s failed during processing; inspect schema/normalization.', self.id)
+        self.write({'last_attempt': now, 'state': 'failed',
+                    'message': 'Processing failed. Check the response schema and server installation.'})
 
     def _notify_latest(self):
         if self.market_id and self.market_id.enabled:

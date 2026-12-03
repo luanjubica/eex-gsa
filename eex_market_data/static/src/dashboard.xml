@@ -1,5 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <templates xml:space="preserve">
+    <t t-name="eex_market_data.CheckTimer" owl="1">
+        <div class="eex-progress-copy">
+            <strong t-esc="props.busy ? 'Checking Odoo now…' : 'Watching for new data · full recheck in ' + state.seconds + 's'"/>
+            <span>Changes appear within seconds · <t t-esc="props.interval"/> second full recheck · no direct EEX API call</span>
+        </div>
+        <div class="eex-progress-track" role="progressbar" aria-label="Time until next full board check" aria-valuemin="0" aria-valuemax="100" t-att-aria-valuenow="state.progress">
+            <span class="eex-progress-bar eex-progress-check" t-att-style="'width: ' + state.progress + '%'"/>
+        </div>
+    </t>
     <t t-name="eex_market_data.Dashboard" owl="1">
         <div class="eex-board">
             <header class="eex-header">
@@ -21,13 +30,7 @@
                         <div t-if="state.data.live_stats"><span>Last collection target</span><strong><t t-esc="state.data.fast_last_interval"/> sec</strong></div><div><span>Feed collection</span><strong t-esc="state.data.collection_progress.label"/></div>
                     </div>
                     <div class="eex-progress-card">
-                        <div class="eex-progress-copy">
-                            <strong t-esc="state.busy ? 'Checking Odoo now…' : 'Next board cache check in ' + state.secondsUntilCheck + 's'"/>
-                            <span><t t-esc="state.data.board_refresh_interval"/> second cache timer · no direct EEX API call</span>
-                        </div>
-                        <div class="eex-progress-track" role="progressbar" aria-label="Time until next board cache check" aria-valuemin="0" aria-valuemax="100" t-att-aria-valuenow="state.checkProgress">
-                            <span class="eex-progress-bar eex-progress-check" t-att-style="'width: ' + state.checkProgress + '%'"/>
-                        </div>
+                        <EexCheckTimer nextAt="state.nextAt" duration="state.duration" busy="state.busy" interval="state.data.board_refresh_interval"/>
                         <div class="eex-collection-progress">
                             <span><t t-esc="state.data.collection_progress.done"/> / <t t-esc="state.data.collection_progress.total"/> feeds</span>
                             <div class="eex-progress-track" role="progressbar" aria-label="Feed collection progress" aria-valuemin="0" aria-valuemax="100" t-att-aria-valuenow="state.data.collection_progress.percent">
@@ -50,7 +53,7 @@
                         </table>
                     </div>
                     <div t-else="" class="eex-empty-state"><i class="fa fa-list-alt"/><h2>Choose your futures</h2><p>Add instruments from the catalogue to start following their prices.</p><button t-if="state.data.can_edit" class="btn btn-primary" t-on-click="edit">Select instruments</button></div>
-                    <p class="eex-footnote">The board checks Odoo's cache every <t t-esc="state.data.board_refresh_interval"/> seconds while this page is visible; this check never calls EEX. <t t-if="state.data.live_stats">Last price updates after each completed statistics fetch. </t>Collection targets depend on queue load and EEX limits. Changed numeric values are highlighted for 30 seconds. “—” means unavailable; settlement prices are for the displayed trading date.</p>
+                    <p class="eex-footnote">While this page is visible the board checks Odoo every few seconds for newly stored values and reloads when something changed, plus a full recheck every <t t-esc="state.data.board_refresh_interval"/> seconds; these checks never call EEX. <t t-if="state.data.live_stats">Last price updates after each completed statistics fetch. </t>Collection targets depend on queue load and EEX limits. Changed numeric values are highlighted for 30 seconds. “—” means unavailable; settlement prices are for the displayed trading date.</p>
                 </t>
                 <div t-else="" class="eex-empty-state"><i class="fa fa-line-chart"/><h2>A watchlist for your markets</h2><p>Create a personal selection of futures, choose your columns, and set a collection interval.</p><button class="btn btn-primary" t-on-click="create">Create watchlist</button></div>
             </t>

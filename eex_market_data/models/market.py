@@ -130,6 +130,7 @@ class EexMarket(models.Model):
         self.check_access_rule('write')
         for record in self.filtered('enabled'):
             self.env['eex.job'].sudo()._enqueue(record.connection_id, 'dates', record)
+        self.env['eex.job']._trigger_collection()
         return True
 
 
