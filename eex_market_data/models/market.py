@@ -24,6 +24,7 @@ CONTINUOUS_SYMBOLS = {
     '/E.FDB_WEEK': ('FDB', 'week'),
     '/E.FDW_WEEK': ('FDW', 'weekend'),
     '/E.FZB_WEEK': ('FZB', 'week'),
+    '/E.FKB_WEEK': ('FKB', 'week'),
     '/E.F9_DAILY': ('F9', 'day'),
     '/E.F9B_WEEK': ('F9B', 'week'),
     '/E.W9B_WEEK': ('W9B', 'weekend'),
