@@ -42,14 +42,19 @@
                     <div t-if="state.data.pending" class="alert alert-info">A collection refresh has been requested. Prices appear after the background worker completes.</div>
                     <div t-if="state.data.unresolved_series.length" class="alert alert-warning" role="status">Waiting for a matching contract for <t t-esc="state.data.unresolved_series.join(', ')"/>.</div>
                     <div class="eex-table-wrap" t-if="state.data.rows.length">
-                        <table class="table table-sm eex-table"><thead><tr><th t-foreach="state.data.columns" t-as="column" t-key="column.key" t-att-class="column.type === 'number' ? 'text-end' : ''" t-esc="column.label"/></tr></thead>
-                            <tbody><tr t-foreach="state.data.rows" t-as="row" t-key="row.id">
-                                <td t-foreach="state.data.columns" t-as="column" t-key="column.key" t-att-class="cellClass(row, column)" t-att-title="title(row, column)">
-                                    <span t-if="column.type === 'status'" t-att-class="'eex-dot eex-' + rawValue(row, column)"/>
-                                    <strong t-if="column.key === 'name'" t-esc="value(row, column)"/>
-                                    <span t-else="" t-att-class="isChanged(row, column.key) ? 'eex-value-changed' : ''" t-esc="value(row, column)"/>
-                                </td>
-                            </tr></tbody>
+                        <table class="table table-sm eex-table"><thead><tr><th t-foreach="state.data.columns" t-as="column" t-key="column.key" t-att-class="['number', 'percent'].includes(column.type) ? 'text-end' : ''" t-esc="column.label"/></tr></thead>
+                            <tbody><t t-foreach="displayRows" t-as="item" t-key="item.key">
+                                <tr t-if="item.type === 'group'" class="eex-group-row" t-on-click="() => this.toggleGroup(item.label)">
+                                    <th t-att-colspan="state.data.columns.length"><i t-att-class="'fa me-2 ' + (state.collapsed[item.label] ? 'fa-caret-right' : 'fa-caret-down')"/><t t-esc="item.label"/><span class="eex-group-count"><t t-esc="item.count"/></span></th>
+                                </tr>
+                                <tr t-else="" t-att-class="item.row.label ? 'eex-labelled-row' : ''">
+                                    <td t-foreach="state.data.columns" t-as="column" t-key="column.key" t-att-class="cellClass(item.row, column)" t-att-title="title(item.row, column)">
+                                        <span t-if="column.type === 'status'" t-att-class="'eex-dot eex-' + rawValue(item.row, column)"/>
+                                        <strong t-if="column.key === 'name' || column.key === 'label'" t-esc="value(item.row, column)"/>
+                                        <span t-else="" t-att-class="isChanged(item.row, column.key) ? 'eex-value-changed' : ''" t-esc="value(item.row, column)"/>
+                                    </td>
+                                </tr>
+                            </t></tbody>
                         </table>
                     </div>
                     <div t-else="" class="eex-empty-state"><i class="fa fa-list-alt"/><h2>Choose your futures</h2><p>Add instruments from the catalogue to start following their prices.</p><button t-if="state.data.can_edit" class="btn btn-primary" t-on-click="edit">Select instruments</button></div>
@@ -79,14 +84,14 @@
                         <div class="eex-history-title"><h2 t-esc="table.name"/><span><t t-esc="state.data.metric_label"/> · <t t-esc="table.rows.length"/> dates</span></div>
                         <div class="eex-table-wrap">
                             <table class="table eex-table eex-history-table">
-                                <thead><tr><th class="eex-date-column">Trading date</th><th class="text-end" t-foreach="table.instruments" t-as="instrument" t-key="instrument.id"><strong t-esc="instrument.short_code"/><small t-esc="instrument.maturity"/><small><t t-esc="instrument.currency || '—'"/> / <t t-esc="instrument.unit || '—'"/></small></th></tr></thead>
+                                <thead><tr><th class="eex-date-column">Trading date</th><th class="text-end" t-foreach="table.instruments" t-as="instrument" t-key="instrument.id"><strong><t t-if="table.by_category" t-esc="instrument.area + ' '"/><t t-esc="instrument.label || instrument.symbol || instrument.short_code"/></strong><small t-esc="instrument.name"/><small><t t-esc="instrument.currency || '—'"/> / <t t-esc="instrument.unit || '—'"/></small></th></tr></thead>
                                 <tbody><tr t-foreach="table.rows" t-as="row" t-key="row.date"><th class="eex-date-column" t-esc="row.date"/><td class="text-end eex-number" t-foreach="row.values" t-as="item" t-key="item_index" t-esc="value(item, state.metric)"/></tr></tbody>
                             </table>
                         </div>
                     </section>
                 </t>
                 <div t-else="" class="eex-empty-state"><i class="fa fa-table"/><h2>No daily history yet</h2><p>Queue the latest EEX trading days, then return when background collection completes.</p><button class="btn btn-primary" t-on-click="loadHistory">Load history</button></div>
-                <p class="eex-footnote">Each market has its own date-by-instrument table. Use the value selector for settlement close, last trade, OHLC, or volume. All update timestamps are UTC.</p>
+                <p class="eex-footnote">Each market (or, when the board groups by instrument category, each category) has its own date-by-instrument table. A rolling column shows, on each date, the contract its symbol stood for on that date; the column heading names today's contract. Use the value selector for settlement close, last trade, OHLC, or volume. All update timestamps are UTC.</p>
             </t>
             <div t-elif="!state.error" class="eex-empty-state">Loading daily history…</div>
         </div>

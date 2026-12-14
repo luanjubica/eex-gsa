@@ -61,3 +61,49 @@ def quote_values(row, kind):
     if not is_outright(row):
         return None
     return {name: number(row.get(source)) for name, source in FEED_FIELDS[kind].items()}
+
+
+# Non-price fields read from the same rows. Each entry lists the EEX names to
+# try in order; the first one present wins.
+DETAIL_NUMBERS = {
+    'stat': {'open_interest': ('GrossOpenIntSz', 'OpenInterest', 'OpenIntSz'),
+             'trade_size': ('LastQty', 'LastSz', 'LastTrdSz', 'LastTrdQty')},
+    'tob': {'bid_size': ('BidSz',), 'ask_size': ('AskSz',)},
+    'spr': {},
+}
+DETAIL_TIMES = {
+    'stat': {'trade_at': ('LastTm', 'LastTrdTm', 'LastTrdTime', 'LastTime')},
+    'tob': {},
+    'spr': {},
+}
+
+
+def _first(row, names):
+    for name in names:
+        if row.get(name) not in (None, ''):
+            return row.get(name)
+    return None
+
+
+def quote_details(row, kind):
+    """Sizes, open interest, lot size and trade time of an outright quote row."""
+    details = {}
+    for name, sources in DETAIL_NUMBERS.get(kind, {}).items():
+        value = number(_first(row, sources))
+        if value is not None:
+            details[name] = value
+    for name, sources in DETAIL_TIMES.get(kind, {}).items():
+        try:
+            value = utc_timestamp(_first(row, sources))
+        except ValueError:
+            value = None
+        if value:
+            details[name] = value.strftime('%Y-%m-%d %H:%M:%S')
+    if kind == 'tob':
+        # Lot size in MWh: the volume of one side divided by its size in lots.
+        for size_key, volume_key in (('BidSz', 'BidVol'), ('AskSz', 'AskVol')):
+            size, volume = number(row.get(size_key)), number(row.get(volume_key))
+            if size and volume:
+                details['lot_size'] = round(volume / size, 6)
+                break
+    return details

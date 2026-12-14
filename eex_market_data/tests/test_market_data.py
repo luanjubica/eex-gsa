@@ -537,3 +537,227 @@ sheets:
         self.assertNotEqual(board.dashboard_version(self.watchlist.id), before)
         with self.assertRaises(AccessError):
             self.watchlist.with_user(self.bob).dashboard_version(self.watchlist.id)
+
+    # ----- files.yaml boards, grouping, detail columns, history by date -----
+
+    def _contracts(self):
+        """DE: day contracts for yesterday, today and tomorrow, two weeks, two months.
+        BG: two months only (no day or week contracts)."""
+        today = fields.Date.today()
+        Instrument = self.env['eex.instrument']
+        self.bg = self.env['eex.market'].create({'connection_id': self.connection.id, 'commodity': 'POWER',
+                                                 'area': 'BG', 'enabled': True, 'trade_date': today})
+        monday = today - timedelta(days=today.weekday())
+        made = {}
+
+        def make(key, market, code, start, kind, end=None, available=True, expiry=None):
+            made[key] = Instrument.create({
+                'name': '%s %s' % (code, start), 'market_id': market.id, 'isin': 'T' + key,
+                'short_code': code, 'maturity': start.strftime('%Y%m') if kind == 'Month' else start.strftime('%Y%m%d'),
+                'maturity_type': kind, 'delivery_start': start, 'delivery_end': end or start,
+                'expiry_date': expiry or end or start, 'available': available, 'currency': 'EUR', 'price_unit': 'MWh'})
+        make('DAYM1', self.market, 'DB01', today - timedelta(days=1), 'Day', available=False)
+        make('DAY0', self.market, 'DB02', today, 'Day')
+        make('DAY1', self.market, 'DB03', today + timedelta(days=1), 'Day')
+        make('WK0', self.market, 'DEB1', monday, 'Week', monday + timedelta(days=6))
+        make('WK1', self.market, 'DEB2', monday + timedelta(days=7), 'Week', monday + timedelta(days=13))
+        first = today.replace(day=1)
+        nxt = (first + timedelta(days=32)).replace(day=1)
+        after = (nxt + timedelta(days=32)).replace(day=1)
+        make('M0', self.market, 'DEBM', first, 'Month', nxt - timedelta(days=1))
+        make('M1', self.market, 'DEBM', nxt, 'Month', after - timedelta(days=1))
+        make('BGM0', self.bg, 'FKBM', first, 'Month', nxt - timedelta(days=1))
+        make('BGM1', self.bg, 'FKBM', nxt, 'Month', after - timedelta(days=1))
+        return made
+
+    FILES_YAML = '''# eex-data files.yaml
+commodity: POWER
+history_days: 30
+
+areas:
+  BG: {week: FKB, month: FKBM}
+  DE: {day: DB, week: DEB, month: DEBM}   # Germany
+
+live:
+  - {label: WEEK+1, symbol: "/E.{week}_WEEK<1>"}
+  - {label: Month +1, symbol: "/E.{month}<1>"}
+
+settlement:
+  - "/E.{day}_DAILY<0>"
+  - "/E.{month}<1>"
+'''
+
+    def _import_files(self, text=None, name='Files board'):
+        wizard = self.env['eex.book.import.wizard'].with_user(self.alice).create({
+            'file_data': base64.b64encode((text or self.FILES_YAML).encode()), 'filename': 'files.yaml',
+            'name': name})
+        action = wizard.action_import()
+        return self.env['eex.watchlist'].with_user(self.alice).browse(action['params']['watchlist_id'])
+
+    def test_files_yaml_import_keeps_labels_roles_and_order(self):
+        made = self._contracts()
+        board = self._import_files()
+        self.assertEqual(board.group_by, 'market')
+        self.assertEqual(board.history_days, 30)
+        lines = [(line.market_id.area, line.role, line.label or '', line.symbol) for line in board.series_ids]
+        # Area order of the file; BG has no day code, so its daily settlement symbol is skipped.
+        self.assertEqual(lines, [
+            ('BG', 'live', 'WEEK+1', '/E.FKB_WEEK<1>'),
+            ('BG', 'live', 'Month +1', '/E.FKBM<1>'),
+            ('BG', 'settlement', '', '/E.FKBM<1>'),
+            ('DE', 'live', 'WEEK+1', '/E.DEB_WEEK<1>'),
+            ('DE', 'live', 'Month +1', '/E.DEBM<1>'),
+            ('DE', 'settlement', '', '/E.DB_DAILY<0>'),
+            ('DE', 'settlement', '', '/E.DEBM<1>'),
+        ])
+        # BG lists no weeks: the line waits instead of failing the import.
+        self.assertFalse(board.series_ids[0].instrument_id)
+        self.assertEqual(board.series_ids[3].instrument_id, made['WK1'])
+        data = board.dashboard_data(board.id)
+        self.assertEqual([row['label'] for row in data['rows']], ['Month +1', 'WEEK+1', 'Month +1'])
+        self.assertEqual([row['group'] for row in data['rows']], ['POWER / BG', 'POWER / DE', 'POWER / DE'])
+        self.assertEqual(data['unresolved_series'], ['/E.FKB_WEEK<1>'])
+        self.assertIn('label', [column['key'] for column in data['columns']])
+        # The file comes back unchanged until a line is edited.
+        self.assertEqual(board.sudo()._source_yaml_current(), self.FILES_YAML)
+        board.series_ids[0].label = 'Next week'
+        self.assertFalse(board.sudo()._source_yaml_current())
+
+    def test_files_yaml_rejects_unsafe_or_unknown_content(self):
+        self._contracts()
+        bad = {
+            'unknown placeholder': self.FILES_YAML.replace('{week}_WEEK', '{fortnight}_WEEK'),
+            'yaml tag': self.FILES_YAML.replace('commodity: POWER', 'commodity: !!python/object POWER'),
+            'unknown slot': self.FILES_YAML.replace('{week: FKB,', '{weekly: FKB,'),
+            'missing market': self.FILES_YAML.replace('BG: {', 'XX: {'),
+        }
+        for reason, text in bad.items():
+            with self.subTest(reason), self.assertRaises(ValidationError):
+                self._import_files(text)
+
+    def test_group_rows_by_market_or_category(self):
+        made = self._contracts()
+        Series = self.env['eex.watchlist.series']
+        board = self.env['eex.watchlist'].with_user(self.alice).create({'name': 'Grouped'})
+        for sequence, (market, symbol, label) in enumerate([
+                (self.bg, '/E.FKBM<1>', 'Month +1'), (self.market, '/E.DEB_WEEK<1>', 'WEEK+1'),
+                (self.market, '/E.DEBM<1>', 'Month +1'), (self.market, '/E.DEBM<0>', False)], 1):
+            Series.with_user(self.alice).create({'watchlist_id': board.id, 'market_id': market.id,
+                                                 'symbol': symbol, 'label': label, 'sequence': sequence})
+        rows = lambda: [(row['group'], row['area'], row['label']) for row in board.dashboard_data(board.id)['rows']]
+        self.assertEqual(rows(), [('', 'BG', 'Month +1'), ('', 'DE', 'WEEK+1'), ('', 'DE', 'Month +1'), ('', 'DE', '')])
+        board.group_by = 'market'
+        self.assertEqual(rows(), [('POWER / BG', 'BG', 'Month +1'), ('POWER / DE', 'DE', 'WEEK+1'),
+                                  ('POWER / DE', 'DE', 'Month +1'), ('POWER / DE', 'DE', '')])
+        board.group_by = 'category'
+        # Labels first in file order, one row per market; an unlabeled line falls in its contract type.
+        self.assertEqual(rows(), [('Month +1', 'BG', 'Month +1'), ('Month +1', 'DE', 'Month +1'),
+                                  ('WEEK+1', 'DE', 'WEEK+1'), ('Month', 'DE', '')])
+        data = board.dashboard_data(board.id)
+        self.assertEqual(len({row['id'] for row in data['rows']}), 4)
+        self.assertEqual(data['rows'][0]['instrument_id'], made['BGM1'].id)
+        # A board without labels hides the Label column and keeps the old order.
+        self.assertNotIn('label', [column['key'] for column in self.watchlist.dashboard_data(self.watchlist.id)['columns']])
+
+    def test_detail_columns_from_feeds_and_history(self):
+        today = self.market.trade_date
+        self.instrument.write({'maturity_type': 'Month', 'delivery_start': fields.Date.to_date('2027-01-01'),
+                               'delivery_end': fields.Date.to_date('2027-01-31')})
+        self.job('tob')._store_quotes([self.row(BidPx=100.5, AskPx=101.0, BidSz=4, AskSz=2, BidVol=2976, AskVol=1488,
+                                                 Tm='%sT09:15:30Z' % today)])
+        self.job('stat')._store_quotes([self.row(LastPx=102.0, TotTrdVol=50, GrossOpenIntSz=1234, LastQty=5,
+                                                  LastTm='%sT10:01:02Z' % today)])
+        previous = today - timedelta(days=1)
+        for days_back, metrics in ((1, {'settlement': 98.0, 'open': 97.0, 'high': 99.0, 'low': 96.5, 'volume': 20}),
+                                   (2, {'settlement': 95.0, 'volume': 30})):
+            for metric, value in metrics.items():
+                self.env['eex.historical'].create({
+                    'instrument_id': self.instrument.id, 'kind': 'spr' if metric == 'settlement' else 'stat',
+                    'trade_date': today - timedelta(days=days_back), 'metric': metric, 'value': value,
+                    'fetched_at': fields.Datetime.now()})
+        # Sampled history still holds price metrics only.
+        self.assertFalse(self.env['eex.snapshot'].search([('metric', 'not in', ['last', 'open', 'high', 'low', 'volume',
+                                                                                 'bid', 'ask', 'settlement'])]))
+        row = self.watchlist.dashboard_data(self.watchlist.id)['rows'][0]
+        self.assertEqual(row['feeds']['tob']['values']['bid_size'], 4)
+        self.assertEqual(row['feeds']['tob']['values']['ask_size'], 2)
+        self.assertEqual(row['feeds']['tob']['values']['lot_size'], 744)
+        self.assertEqual(row['feeds']['stat']['values']['open_interest'], 1234)
+        self.assertEqual(row['feeds']['stat']['values']['trade_size'], 5)
+        calc = row['calc']
+        self.assertEqual((calc['bid_date'], calc['bid_time']), (str(today), '09:15:30'))
+        self.assertEqual((calc['trade_date'], calc['trade_time']), (str(today), '10:01:02'))
+        self.assertEqual((calc['prev_close'], calc['prev_open'], calc['prev_high'], calc['prev_low'], calc['prev_volume']),
+                         (98.0, 97.0, 99.0, 96.5, 20))
+        self.assertEqual(calc['hist_volume'], 50)
+        self.assertEqual((calc['mrv'], calc['net_change'], calc['percent_change']), (102.0, 4.0, 4.0816))
+        self.assertEqual(calc['contract_date'], 'Jan-27')
+        self.assertEqual(calc['display_date'], self.instrument.name)
+        # Without a trade today, the most recent value falls back to the previous close.
+        self.instrument.quote_ids.filtered(lambda quote: quote.kind == 'stat').unlink()
+        calc = self.watchlist.dashboard_data(self.watchlist.id)['rows'][0]['calc']
+        self.assertEqual((calc['mrv'], calc['mrv_at'], calc['net_change']), (98.0, str(previous), 0.0))
+
+    def test_history_follows_rolling_contract_by_date(self):
+        made = self._contracts()
+        today = fields.Date.today()
+        board = self.env['eex.watchlist'].with_user(self.alice).create({'name': 'Days', 'history_days': 5})
+        self.env['eex.watchlist.series'].with_user(self.alice).create({
+            'watchlist_id': board.id, 'market_id': self.market.id, 'symbol': '/E.DB_DAILY<0>', 'role': 'settlement',
+            'label': 'Day'})
+        yesterday = today - timedelta(days=1)
+        for date, contract, value in ((yesterday, made['DAYM1'], 70.0), (today, made['DAY0'], 80.0),
+                                      (yesterday, made['DAY0'], 999.0)):
+            self.env['eex.historical'].create({'instrument_id': contract.id, 'kind': 'spr', 'trade_date': date,
+                                               'metric': 'settlement', 'value': value,
+                                               'fetched_at': fields.Datetime.now()})
+        data = board.history_dashboard_data(board.id)
+        table = data['tables'][0]
+        self.assertEqual(data['days'], 5)
+        self.assertEqual(table['instruments'][0]['label'], 'Day')
+        # Each date shows the day contract delivering on that date, not today's contract.
+        self.assertEqual(table['rows'], [{'date': str(yesterday), 'values': [70.0]},
+                                         {'date': str(today), 'values': [80.0]}])
+        # History collection fetches those past contracts too, and honours the board's window.
+        job = self.env['eex.job']._enqueue(self.connection, 'dates', self.market)
+        self.assertIn(made['DAYM1'], job._history_instruments(yesterday, today))
+        self.connection.history_backfill_days = 3
+        board.history_days = 40
+        self.assertEqual(job._history_days(self.connection), 40)
+        # Live-only lines are not history columns.
+        board.series_ids.role = 'live'
+        self.assertEqual(board.history_dashboard_data(board.id)['tables'], [])
+
+    def test_live_and_settlement_exports(self):
+        import io
+        import openpyxl
+        from .. import controllers
+        self._contracts()
+        board = self._import_files()
+        board.group_by = 'category'
+        responses = []
+
+        class Request:
+            env = self.env(user=self.alice)
+
+            @staticmethod
+            def make_response(body, headers):
+                responses.append((body, dict(headers)))
+                return body
+        with patch.object(controllers, 'request', Request):
+            exporter = controllers.EexExport()
+            exporter.export_watchlist(board.id)
+            exporter.export_history(board.id)
+            exporter.export_book(board.id)
+        (live, live_headers), (settlement, settlement_headers), (source, source_headers) = responses
+        self.assertIn('EEX_Live_', live_headers['Content-Disposition'])
+        self.assertIn('EEX_Settlement_', settlement_headers['Content-Disposition'])
+        workbook = openpyxl.load_workbook(io.BytesIO(live))
+        self.assertEqual(workbook.sheetnames, ['ALL INSTRUMENT', 'BY INSTRUMENT', 'About'])
+        by_instrument = [[cell.value for cell in row] for row in workbook['BY INSTRUMENT'].iter_rows(max_col=2)]
+        self.assertEqual(by_instrument[0], ['Instrument', 'Label'])
+        self.assertEqual([row[0] for row in by_instrument[1:]], ['WEEK+1', 'Month +1', 'Month +1'])
+        settlement_book = openpyxl.load_workbook(io.BytesIO(settlement))
+        self.assertIn('History data', settlement_book.sheetnames)
+        self.assertEqual(source.decode(), self.FILES_YAML)
+        self.assertIn('files.yaml', source_headers['Content-Disposition'])

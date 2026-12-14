@@ -1,11 +1,14 @@
 import io
-from collections import defaultdict
+from datetime import datetime
 
+import pytz
 import xlsxwriter
 from werkzeug.exceptions import NotFound
 
 from odoo import fields, http
 from odoo.http import request, content_disposition
+
+from .models.watchlist import VOLUME_FIELDS
 
 
 class EexExport(http.Controller):
@@ -16,50 +19,93 @@ class EexExport(http.Controller):
         watchlist._check_read()
         return watchlist
 
+    @staticmethod
+    def _today():
+        return datetime.now(pytz.timezone('Europe/Berlin')).date().isoformat()
+
     @http.route('/eex/watchlist/<int:watchlist_id>/export', type='http', auth='user', methods=['GET'])
     def export_watchlist(self, watchlist_id):
+        """EEX_Live_<date>.xlsx: ALL INSTRUMENT in board order, BY INSTRUMENT grouped by
+        label or contract type with one row per market."""
         watchlist = self._watchlist(watchlist_id)
         data = watchlist.dashboard_data(watchlist_id)
         output = io.BytesIO()
         book = xlsxwriter.Workbook(output, {'in_memory': True, 'strings_to_formulas': False, 'strings_to_urls': False})
-        sheet = book.add_worksheet('Watchlist')
         header = book.add_format({'bold': True, 'bg_color': '#173B49', 'font_color': '#FFFFFF'})
-        price = book.add_format({'num_format': '#,##0.0000;[Red]-#,##0.0000'})
-        columns = [column['label'] for column in data['columns']]
-        sheet.write_row(0, 0, columns, header)
-        for index, row in enumerate(data['rows'], 1):
-            for column_index, column in enumerate(data['columns']):
-                value = self._board_value(row, column)
-                if value is not None:
-                    if column['type'] == 'number':
-                        sheet.write_number(index, column_index, value, price)
-                    else:
-                        sheet.write(index, column_index, value)
-        sheet.freeze_panes(1, 1)
-        sheet.autofilter(0, 0, len(data['rows']), len(columns) - 1)
-        sheet.set_column(0, max(0, len(columns) - 1), 20)
+        group_format = book.add_format({'bold': True, 'bg_color': '#E8F0F2', 'font_color': '#173B49'})
+        formats = {
+            'number': book.add_format({'num_format': '#,##0.0000;[Red]-#,##0.0000'}),
+            'volume': book.add_format({'num_format': '#,##0.##;[Red]-#,##0.##'}),
+            'percent': book.add_format({'num_format': '0.00"%";[Red]-0.00"%"'}),
+        }
+        columns = data['columns']
+        rows_by_id = {row['id']: row for row in data['rows']}
+
+        def write_sheet(name, groups, group_title):
+            sheet = book.add_worksheet(name)
+            headers = ([group_title] if group_title else []) + [column['label'] for column in columns]
+            sheet.write_row(0, 0, headers, header)
+            offset = 1 if group_title else 0
+            index = 0
+            for group, rows in groups:
+                for row in rows:
+                    index += 1
+                    if group_title:
+                        sheet.write(index, 0, group or '', group_format)
+                    for column_index, column in enumerate(columns, offset):
+                        value = self._board_value(row, column)
+                        if value is None:
+                            continue
+                        if column['type'] in ('number', 'percent'):
+                            kind = 'percent' if column['type'] == 'percent' else \
+                                'volume' if column['field'] in VOLUME_FIELDS else 'number'
+                            sheet.write_number(index, column_index, value, formats[kind])
+                        else:
+                            sheet.write(index, column_index, value)
+            sheet.freeze_panes(1, offset + 1)
+            sheet.autofilter(0, 0, max(1, index), len(headers) - 1)
+            sheet.set_column(0, max(0, len(headers) - 1), 18)
+
+        grouped = data.get('group_by') not in (None, 'none')
+        board = []
+        for row in data['rows']:
+            if board and board[-1][0] == row.get('group'):
+                board[-1][1].append(row)
+            else:
+                board.append((row.get('group'), [row]))
+        write_sheet('ALL INSTRUMENT', board, 'Market' if data.get('group_by') == 'market'
+                    else 'Instrument' if grouped else None)
+        lines = [line for line in watchlist._board_lines('live') if line['instrument']]
+        by_instrument = [(name, [rows_by_id[line['key']] for line in group_lines if line['key'] in rows_by_id])
+                         for name, group_lines in watchlist._group_lines(lines, 'category')]
+        write_sheet('BY INSTRUMENT', by_instrument, 'Instrument')
         note = book.add_worksheet('About')
         note.set_column(0, 0, 105)
         for index, line in enumerate([
             'EEX watchlist: ' + data['name'],
             'Exported cached observations. Exporting does not fetch fresh market data.',
             'Subscription timing: ' + data['timing'],
+            'ALL INSTRUMENT follows the board order; BY INSTRUMENT groups rows by label, or by contract type '
+            'where a row has no label, with one row per market.',
             'Blank price cells mean unavailable data. Zero and negative prices are preserved.',
-            'Statistics include exchange and trade registration activity. Source time is unavailable for statistics.',
+            'Bid, ask, trade and MRV dates and times are UTC. Prev. values are the latest stored daily '
+            'history before the trading date; Hist. Volume sums the board\'s history window.',
             'Settlement is for the displayed trading date; no previous-day settlement is substituted.',
             'Check each feed status, trading date and fetch time before using its values.',
         ]):
             note.write_string(index, 0, line)
         book.close()
-        return self._response(output, 'eex-watchlist-%s.xlsx' % watchlist.id)
+        return self._response(output, 'EEX_Live_%s.xlsx' % self._today())
 
     @http.route('/eex/watchlist/<int:watchlist_id>/book/export', type='http', auth='user', methods=['GET'])
     def export_book(self, watchlist_id):
         watchlist = self._watchlist(watchlist_id)
-        payload = watchlist._book_yaml().encode('utf-8')
+        source = watchlist.sudo()._source_yaml_current()
+        payload = (source or watchlist._book_yaml()).encode('utf-8')
+        filename = 'files.yaml' if source else 'eex-book-%s.yaml' % watchlist.id
         return request.make_response(payload, headers=[
             ('Content-Type', 'application/yaml; charset=utf-8'),
-            ('Content-Disposition', content_disposition('eex-book-%s.yaml' % watchlist.id)),
+            ('Content-Disposition', content_disposition(filename)),
             ('Cache-Control', 'no-store'),
         ])
 
@@ -67,10 +113,13 @@ class EexExport(http.Controller):
     def _board_value(row, column):
         if column['source'] == 'instrument':
             value = row.get(column['field'])
+        elif column['source'] == 'calc':
+            value = (row.get('calc') or {}).get(column['field'])
         else:
             feed = row['feeds'][column['source']]
-            value = (feed.get('values') or {}).get(column['field']) if column['type'] == 'number' \
-                    else feed.get(column['field'])
+            values = feed.get('values') or {}
+            value = values.get(column['field']) if column['type'] == 'number' or column['field'] in values \
+                else feed.get(column['field'])
         if column['type'] == 'status':
             return {'ok': 'Available', 'waiting': 'Awaiting data', 'empty': 'No data',
                     'stale': 'Stale cache', 'previous_day': 'Earlier trading day',
@@ -78,15 +127,17 @@ class EexExport(http.Controller):
                     'paused': 'Collection paused'}.get(value, value or '')
         if column['type'] == 'availability':
             return 'Available' if value else 'Outside latest catalogue'
-        if column['type'] == 'datetime' and value:
-            return value + ' UTC'
+        if column['type'] in ('datetime', 'time') and value:
+            return value + ' UTC' if len(value) > 10 or column['type'] == 'time' else value
         return value if value not in (None, '') else None
 
     @http.route('/eex/watchlist/<int:watchlist_id>/history/export', type='http', auth='user', methods=['GET'])
     def export_history(self, watchlist_id):
+        """EEX_Settlement_<date>.xlsx: one tab per market (or per category), dates down,
+        one column per history line; rolling columns follow their contract by date."""
         watchlist = self._watchlist(watchlist_id)
-        connection = request.env['eex.connection'].sudo().search([('company_id', '=', watchlist.company_id.id)], limit=1)
-        days = connection.history_backfill_days if connection else 10
+        days = watchlist._history_window_days()
+        tables = watchlist._history_tables('settlement', days)
         output = io.BytesIO()
         book = xlsxwriter.Workbook(output, {'in_memory': True, 'strings_to_formulas': False, 'strings_to_urls': False})
         title = book.add_format({'bold': True, 'font_size': 14, 'font_color': '#173B49'})
@@ -96,32 +147,31 @@ class EexExport(http.Controller):
         timestamp_format = book.add_format({'num_format': 'yyyy-mm-dd hh:mm:ss'})
         price = book.add_format({'num_format': '#,##0.0000;[Red]-#,##0.0000'})
         used_names = {'History data', 'About'}
-        by_market = defaultdict(list)
-        details = []
-        for instrument in watchlist._effective_instruments():
-            by_market[instrument.market_id].append(instrument)
-        for market, instruments in sorted(by_market.items(), key=lambda item: item[0].name):
-            sheet_name = self._sheet_name(market.name, used_names)
-            sheet = book.add_worksheet(sheet_name)
-            sheet.write(0, 0, '%s — settlement close' % market.name, title)
+        instrument_ids, dates = set(), set()
+        for table in tables:
+            instrument_ids.update(table['instrument_ids'])
+            dates.update(table['dates'])
+            sheet = book.add_worksheet(self._sheet_name(table['name'], used_names))
+            sheet.write(0, 0, '%s — settlement close' % table['name'], title)
             sheet.write(1, 0, 'Date', header)
-            instruments = request.env['eex.instrument'].browse([instrument.id for instrument in instruments])
-            dates, settlements = watchlist._history_rows(instruments, days, 'settlement')
-            _, market_detail = watchlist._history_rows(instruments, days)
-            details.extend(market_detail)
-            values = {(str(row.trade_date), row.instrument_id.id): row.value for row in settlements}
-            for column, instrument in enumerate(instruments, 1):
-                sheet.write(1, column, instrument.name, header)
-                sheet.write(2, column, '%s %s' % (instrument.short_code, instrument.maturity), subheader)
-            for index, trade_date in enumerate(dates, 3):
-                sheet.write_datetime(index, 0, fields.Date.to_date(trade_date), date_format)
-                for column, instrument in enumerate(instruments, 1):
-                    value = values.get((trade_date, instrument.id))
+            sheet.write(2, 0, '', subheader)
+            for column, item in enumerate(table['instruments'], 1):
+                heading = item['label'] or item['symbol'] or item['name']
+                if table['by_category']:
+                    heading = '%s %s' % (item['area'], heading)
+                sheet.write(1, column, heading, header)
+                sheet.write(2, column, item['name'], subheader)
+            for index, row in enumerate(table['rows'], 3):
+                sheet.write_datetime(index, 0, fields.Date.to_date(row['date']), date_format)
+                for column, value in enumerate(row['values'], 1):
                     if value is not None:
                         sheet.write_number(index, column, value, price)
             sheet.freeze_panes(3, 1)
             sheet.set_column(0, 0, 13)
-            sheet.set_column(1, max(1, len(instruments)), 24)
+            sheet.set_column(1, max(1, len(table['instruments'])), 22)
+        details = request.env['eex.historical'].search([
+            ('instrument_id', 'in', sorted(instrument_ids)), ('trade_date', 'in', sorted(dates))],
+            order='trade_date, instrument_id, metric') if instrument_ids and dates else []
         detail = book.add_worksheet('History data')
         detail_columns = ['Date', 'Market', 'Instrument', 'Short code', 'Maturity', 'Metric', 'Value',
                           'Currency', 'Unit', 'Source time (UTC)', 'Fetched (UTC)']
@@ -149,7 +199,9 @@ class EexExport(http.Controller):
         about.set_column(0, 0, 105)
         for index, line in enumerate([
             'EEX API daily history: ' + watchlist.name,
-            'The market sheets follow the supplied add-in pattern: dates in rows and contracts in columns.',
+            'Dates run down each sheet; each column is one board line. A rolling line (for example '
+            '/E.DB_DAILY<0>) shows, on each date, the contract it stood for on that date.',
+            'Row 3 names the contract the line stands for today.',
             'Settlement close uses the EEX /sprs settlement price. Last trade from /stats is listed separately in the detail sheet.',
             'The detail sheet includes every stored metric returned by enabled historical feeds.',
             'This export uses the latest %s stored trading days per market and does not call EEX.' % days,
@@ -157,7 +209,7 @@ class EexExport(http.Controller):
         ]):
             about.write_string(index, 0, line)
         book.close()
-        return self._response(output, 'eex-history-%s.xlsx' % watchlist.id)
+        return self._response(output, 'EEX_Settlement_%s.xlsx' % self._today())
 
     @staticmethod
     def _sheet_name(name, used):
