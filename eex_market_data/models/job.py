@@ -10,7 +10,7 @@ from odoo import api, fields, models, _
 from odoo.exceptions import AccessError
 
 from ..services.client import EexClient, EexError, EexTruncation, INVALID_TOKEN_MESSAGE, MISSING_TOKEN_MESSAGE
-from ..services.normalization import reference_values, quote_values, utc_timestamp
+from ..services.normalization import reference_values, quote_details, quote_values, utc_timestamp
 
 _logger = logging.getLogger(__name__)
 WORKER_LOCK = 1162170674
@@ -358,6 +358,32 @@ class EexJob(models.Model):
         lists = self.env['eex.watchlist'].search([('company_id', '=', self.company_id.id)])
         return lists._effective_instruments().filtered(lambda instrument: instrument.market_id == self.market_id)
 
+    def _history_days(self, connection):
+        """Trading days of history to keep for this market: the longest any board asks for."""
+        lists = self.env['eex.watchlist'].search([('company_id', '=', self.company_id.id), ('history_days', '>', 0)])
+        wanted = [watchlist.history_days for watchlist in lists if self.market_id in watchlist._watched_markets()]
+        return min(366, max([connection.history_backfill_days] + wanted))
+
+    def _history_instruments(self, date_from, date_to):
+        """Watched contracts, plus every contract a board's history column stood for
+        on each date of the range, so rolling columns have a value for every date."""
+        instruments = self._watched_instruments()
+        if not (date_from and date_to and self.market_id):
+            return instruments
+        lines = self.env['eex.watchlist.series'].search([
+            ('company_id', '=', self.company_id.id), ('market_id', '=', self.market_id.id),
+            ('watchlist_id.active', '=', True), ('role', 'in', ('settlement', 'both'))])
+        symbols = set(lines.mapped('symbol'))
+        if not symbols:
+            return instruments
+        resolve = self.market_id._history_resolver()
+        day = date_from
+        while day <= date_to:
+            for symbol in symbols:
+                instruments |= resolve(symbol, day)
+            day += timedelta(days=1)
+        return instruments
+
     def _execute(self, client=None):
         self.ensure_one()
         connection = self.connection_id
@@ -388,10 +414,10 @@ class EexJob(models.Model):
             market.write({'trade_date': max(eligible), 'dates_checked_at': fields.Datetime.now()})
             self._enqueue(connection, 'catalogue', market)
             if connection.retain_history:
-                history_dates = sorted(value for value in eligible if value < today)[-connection.history_backfill_days:]
+                history_dates = sorted(value for value in eligible if value < today)[-self._history_days(connection):]
                 force = market.history_requested
                 if history_dates:
-                    instruments = self._watched_instruments()
+                    instruments = self._history_instruments(history_dates[0], history_dates[-1])
                     if instruments:
                         scope = ','.join(str(instrument_id) for instrument_id in sorted(instruments.ids))
                         for kind in sorted(set(connection._feeds()) & {'stat', 'spr'}):
@@ -465,7 +491,7 @@ class EexJob(models.Model):
     def _store_history(self, rows, kind):
         now = fields.Datetime.now()
         market = self.market_id
-        instruments = self.instrument_id or self._watched_instruments()
+        instruments = self.instrument_id or self._history_instruments(self.history_from, self.history_to)
         instruments_by_isin = {instrument.isin: instrument for instrument in instruments}
         latest = {}
         for row in rows:
@@ -532,7 +558,7 @@ class EexJob(models.Model):
                     raise EexError('Ambiguous duplicate quote rows; previous cache preserved.')
                 if timestamp < previous[1]:
                     continue
-            by_isin[isin] = (values, timestamp)
+            by_isin[isin] = (values, timestamp, quote_details(row, self.kind))
         Quote = self.env['eex.quote']
         known = {quote.instrument_id.id: quote for quote in Quote.search([
             ('instrument_id', 'in', instruments.ids), ('kind', '=', self.kind)])}
@@ -540,16 +566,18 @@ class EexJob(models.Model):
         new_quotes = []
         same_values = []
         for instrument in instruments:
-            pair = by_isin.get(instrument.isin)
-            payload, source_at = pair if pair else ({}, None)
+            entry = by_isin.get(instrument.isin)
+            payload, source_at, details = entry if entry else ({}, None, {})
             values = {'instrument_id': instrument.id, 'kind': self.kind, 'values_json': payload,
+                      'details_json': details,
                       'trade_date': market.trade_date, 'source_at': source_at, 'fetched_at': now,
                       'status': 'ok' if any(v is not None for v in payload.values()) else 'empty'}
             quote = known.get(instrument.id)
             if not quote:
                 new_quotes.append(values)
             elif (quote.trade_date == market.trade_date and quote.source_at == (source_at or False)
-                  and quote.status == values['status'] and (quote.values_json or {}) == payload):
+                  and quote.status == values['status'] and (quote.values_json or {}) == payload
+                  and (quote.details_json or {}) == details):
                 same_values.append(quote.id)
             else:
                 quote.write(values)

@@ -10,7 +10,7 @@
                     <field name="name" placeholder="Use first sheet name"/>
                     <field name="refresh_interval"/>
                 </group>
-                <div class="alert alert-info" role="status">The importer creates one board from all sheets. Fixed symbols select the exact contract; rolling and day/week/weekend symbols follow the current matching catalogue contract as it rolls.</div>
+                <div class="alert alert-info" role="status">Accepts a book YAML (<code>sheets:</code>) or an eex-data <code>files.yaml</code> (<code>areas:</code>, <code>live:</code>, <code>settlement:</code>). A files.yaml keeps its labels and order: live rows become board rows, settlement symbols become Daily history columns, and Export book YAML gives the file back while the lines are unchanged. The importer creates one board from all sheets. Fixed symbols select the exact contract; rolling and day/week/weekend symbols follow the current matching catalogue contract as it rolls.</div>
                 <footer>
                     <button name="action_import" type="object" string="Import and open board" class="btn-primary"/>
                     <button string="Cancel" special="cancel" class="btn-secondary"/>

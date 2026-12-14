@@ -140,6 +140,63 @@ class EexMarket(models.Model):
                 return eligible[offset]
         return self.env['eex.instrument']
 
+    def _history_resolver(self):
+        """Return resolve(symbol, as_of): the contract a symbol stood for on a past trading date.
+
+        Unlike _resolve_book_symbol this includes contracts that have since
+        left the catalogue, so a rolling column can follow its contract back
+        through time (`/E.DB_DAILY<0>` is a different day contract each date).
+        """
+        self.ensure_one()
+        Instrument = self.env['eex.instrument']
+        instruments = Instrument.search([('market_id', '=', self.id)],
+                                        order='delivery_start, maturity, short_code, id')
+        by_code = {}
+        for instrument in instruments:
+            by_code.setdefault((instrument.short_code or '').upper(), []).append(instrument)
+        cache = {}
+
+        def continuous(prefix, series, offset, as_of):
+            periods = {}
+            for instrument in instruments:
+                if not (instrument.short_code or '').upper().startswith(prefix):
+                    continue
+                if not self._series_matches(instrument, series) or not instrument.delivery_start:
+                    continue
+                if instrument.delivery_start >= as_of or (instrument.delivery_end and instrument.delivery_end >= as_of):
+                    periods.setdefault(instrument.delivery_start, instrument)
+            ordered = [periods[start] for start in sorted(periods)]
+            return ordered[offset] if offset < len(ordered) else Instrument
+
+        def resolve(symbol, as_of):
+            normalized = (symbol or '').strip().upper()
+            key = (normalized, as_of)
+            if key in cache:
+                return cache[key]
+            result = Instrument
+            base, offset = split_offset(normalized)
+            fixed = FIXED_SYMBOL.fullmatch(normalized)
+            rolling = ROLLING_SYMBOL.fullmatch(normalized)
+            if base in CONTINUOUS_SYMBOLS:
+                if offset is not None:
+                    result = continuous(*CONTINUOUS_SYMBOLS[base], offset, as_of)
+            elif fixed:
+                root, month_code, short_year = fixed.groups()
+                maturity = '%04d%02d' % (2000 + int(short_year), MONTH_CODES[month_code])
+                result = next((i for i in by_code.get(root, []) if i.maturity == maturity), Instrument)
+            elif rolling and offset is not None:
+                root = rolling.group(1)
+                by_maturity = {}
+                for instrument in by_code.get(root, []):
+                    if not instrument.expiry_date or instrument.expiry_date >= as_of:
+                        by_maturity.setdefault(instrument.maturity, instrument)
+                eligible = list(by_maturity.values())
+                result = eligible[offset] if offset < len(eligible) else Instrument
+            cache[key] = result
+            return result
+
+        return resolve
+
     def _price_channel(self):
         self.ensure_one()
         return 'eex_market_data.market.%s' % self.id
@@ -200,6 +257,9 @@ class EexQuote(models.Model):
     kind = fields.Selection(FEEDS, required=True)
     trade_date = fields.Date(required=True)
     values_json = fields.Json()
+    # Non-price fields of the same EEX row (sizes, open interest, trade time);
+    # kept apart so sampled history only ever holds price metrics.
+    details_json = fields.Json()
     source_at = fields.Datetime(string='Source timestamp')
     fetched_at = fields.Datetime(required=True)
     status = fields.Selection([('ok', 'Available'), ('empty', 'No data')], required=True)

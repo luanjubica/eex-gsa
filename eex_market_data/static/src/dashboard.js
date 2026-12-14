@@ -5,6 +5,9 @@ import { Component, onWillStart, onWillDestroy, onWillUnmount, onWillUpdateProps
 
 const priceFormatter = new Intl.NumberFormat(undefined, { maximumFractionDigits: 4 });
 const volumeFormatter = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+const percentFormatter = new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const VOLUME_FIELDS = new Set(['volume', 'prev_volume', 'hist_volume', 'bid_size', 'ask_size', 'trade_size',
+    'open_interest', 'lot_size']);
 // Open boards ask Odoo every few seconds whether anything changed (one cheap
 // query) and reload only when it did. The full reload at the configured board
 // interval still runs so stale/previous-day statuses age correctly.
@@ -34,7 +37,7 @@ export class EexDashboard extends Component {
         this.action = useService('action');
         this.notification = useService('notification');
         this.state = useState({
-            data: null, error: '', busy: false, changedCells: {}, nextAt: 0, duration: 0,
+            data: null, error: '', busy: false, changedCells: {}, nextAt: 0, duration: 0, collapsed: {},
         });
         this.version = null;
         this.nextChangeCheck = 0;
@@ -178,14 +181,14 @@ export class EexDashboard extends Component {
             if (!this.alive || this.requestedWatchlist !== watchlist) return;
             const rows = this.state.data.rows.filter(row => markets.has(row.market_id));
             const feeds = new Map((data?.rows || []).map(row => [row.id, row.feed]));
-            if (feeds.size !== rows.length || rows.some(row => !feeds.has(row.id))) {
+            if (rows.some(row => !feeds.has(row.instrument_id))) {
                 this.reloadQueued = true;
                 return;
             }
             const expires = Date.now() + 30000;
             const columns = this.state.data.columns.filter(column => column.source === 'stat' && column.type === 'number');
             for (const row of rows) {
-                const feed = feeds.get(row.id);
+                const feed = feeds.get(row.instrument_id);
                 for (const column of columns) {
                     if ((row.feeds.stat.values[column.field] ?? null) !== (feed.values[column.field] ?? null)) {
                         this.state.changedCells[this.cellKey(row, column.key)] = expires;
@@ -210,14 +213,32 @@ export class EexDashboard extends Component {
     }
     cellKey(row, key) { return `${row.id}:${key}`; }
     feedForColumn(row, column) {
-        return column.source === 'instrument' ? null : row.feeds[column.source];
+        return ['instrument', 'calc'].includes(column.source) ? null : row.feeds[column.source];
     }
     rawValue(row, column) {
-        const feed = this.feedForColumn(row, column);
-        const value = column.source === 'instrument' ? row[column.field] :
-            column.type === 'number' ? feed.values[column.field] : feed[column.field];
+        let value;
+        if (column.source === 'instrument') value = row[column.field];
+        else if (column.source === 'calc') value = (row.calc || {})[column.field];
+        else {
+            const feed = row.feeds[column.source];
+            value = column.type === 'number' || column.field in feed.values ? feed.values[column.field] : feed[column.field];
+        }
         return value === undefined ? null : value;
     }
+    get displayRows() {
+        const items = [];
+        let current = null;
+        for (const row of this.state.data.rows) {
+            if (this.state.data.group_by !== 'none' && row.group !== current) {
+                current = row.group;
+                items.push({ type: 'group', key: 'g:' + current, label: current,
+                    count: this.state.data.rows.filter(item => item.group === current).length });
+            }
+            if (!this.state.collapsed[row.group]) items.push({ type: 'row', key: row.id, row });
+        }
+        return items;
+    }
+    toggleGroup(label) { this.state.collapsed[label] = !this.state.collapsed[label]; }
     trackChanges(data) {
         const current = this.state.data;
         if (current?.selected !== data.selected) {
@@ -225,8 +246,9 @@ export class EexDashboard extends Component {
             return;
         }
         const byId = new Map(current.rows.map(row => [row.id, row]));
-        const existing = new Set(current.columns.filter(column => column.type === 'number').map(column => column.key));
-        const columns = data.columns.filter(column => column.type === 'number' && existing.has(column.key));
+        const numeric = column => ['number', 'percent'].includes(column.type);
+        const existing = new Set(current.columns.filter(numeric).map(column => column.key));
+        const columns = data.columns.filter(column => numeric(column) && existing.has(column.key));
         const expires = Date.now() + 30000;
         for (const row of data.rows) {
             const previous = byId.get(row.id);
@@ -274,10 +296,12 @@ export class EexDashboard extends Component {
     value(row, column) {
         const value = this.rawValue(row, column);
         if (value === null || value === '' || value === false && column.type !== 'availability') return '—';
-        if (column.type === 'number') return (column.field === 'volume' ? volumeFormatter : priceFormatter).format(value);
+        if (column.type === 'number') return (VOLUME_FIELDS.has(column.field) ? volumeFormatter : priceFormatter).format(value);
+        if (column.type === 'percent') return percentFormatter.format(value) + ' %';
+        if (column.type === 'time') return value + ' UTC';
         if (column.type === 'status') return this.label(value);
         if (column.type === 'availability') return value ? 'Available' : 'Outside latest catalogue';
-        if (column.type === 'datetime') return value + ' UTC';
+        if (column.type === 'datetime') return value.length > 10 ? value + ' UTC' : value;
         return value;
     }
     label(status) {
@@ -287,8 +311,11 @@ export class EexDashboard extends Component {
     shortTime(feed) { return feed.fetched_at ? feed.fetched_at.slice(11, 19) : '—'; }
     cellClass(row, column) {
         const feed = this.feedForColumn(row, column);
-        return [column.type === 'number' ? 'text-end eex-number' : '',
-            ['date', 'datetime'].includes(column.type) ? 'eex-time-cell' : '',
+        const value = this.rawValue(row, column);
+        return [['number', 'percent'].includes(column.type) ? 'text-end eex-number' : '',
+            ['net_change', 'percent_change'].includes(column.key) && value > 0 ? 'eex-up' : '',
+            ['net_change', 'percent_change'].includes(column.key) && value < 0 ? 'eex-down' : '',
+            ['date', 'datetime', 'time'].includes(column.type) ? 'eex-time-cell' : '',
             column.type === 'text' ? 'eex-text-cell' : '',
             feed && ['stale', 'error', 'authentication', 'paused'].includes(feed.status) ? 'text-warning' : '',
         ].filter(Boolean).join(' ');
